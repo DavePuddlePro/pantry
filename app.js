@@ -61,7 +61,7 @@ const DEFAULTS = () => ({
   recipes: {},
   results: null,
   plan: null,
-  prefs: { mode: 'week', days: 7, meals: ['dinner'], servings: 4, maxTime: 45, veg: true, avoid: '' },
+  prefs: { mode: 'week', days: 7, meals: ['dinner'], servings: 4, maxTime: 45, veg: true, avoid: '', query: '' },
   lastBackup: null,
   quotaLeft: null
 });
@@ -253,11 +253,11 @@ function normalize(r) {
   };
 }
 const MEAL_TYPE = { breakfast: 'breakfast', lunch: 'main course', dinner: 'main course' };
-async function searchRecipes(meal, number) {
+async function searchRecipes(meal, number, offset = 0) {
   const p = S.prefs;
   const pantryNames = S.pantry.slice(0, 30).map(i => i.name).join(',');
   const data = await api('/recipes/complexSearch', {
-    includeIngredients: pantryNames, type: MEAL_TYPE[meal], maxReadyTime: p.maxTime || '',
+    query: p.query || '', offset: offset || '', includeIngredients: pantryNames, type: MEAL_TYPE[meal], maxReadyTime: p.maxTime || '',
     excludeIngredients: p.avoid || '', sort: pantryNames ? 'min-missing-ingredients' : 'popularity',
     ignorePantry: 'true', fillIngredients: 'true', addRecipeInformation: 'true', addRecipeInstructions: 'true',
     instructionsRequired: 'true', number
@@ -462,6 +462,7 @@ V.find = () => {
       <div class="seg" role="group" aria-label="Plan"><button type="button" data-a="pref" data-k="mode" data-v="one" ${pr('mode', 'one')}>Just one meal</button><button type="button" data-a="pref" data-k="mode" data-v="week" ${pr('mode', 'week')}>A week of meals</button></div>
       ${p.mode === 'week' ? `<div class="between"><span class="small" style="font-weight:600">How many days?</span><div class="row" style="gap:6px">${[3, 5, 7].map(d => `<button type="button" class="toggle" data-a="pref" data-k="days" data-v="${d}" ${pr('days', d)} style="min-width:52px">${d}</button>`).join('')}</div></div>` : ''}
     </section>
+    <label class="field">What sounds good? (optional)<input type="text" id="query" value="${esc(p.query)}" placeholder="e.g. tacos, soup, pasta" autocomplete="off"></label>
     <section class="stack"><h2>Which meals?</h2>
       <div class="wrap">${['breakfast', 'lunch', 'dinner'].map(m => `<button type="button" class="toggle" data-a="meal" data-v="${m}" aria-pressed="${p.meals.includes(m)}">${cap(m)}</button>`).join('')}</div>
     </section>
@@ -474,7 +475,7 @@ V.find = () => {
     <label class="card between" style="cursor:pointer"><span><strong style="font-size:15px">Must include a vegetable</strong><br><span class="xs muted">Onion and garlic don’t count</span></span><input type="checkbox" id="veg" ${p.veg ? 'checked' : ''}></label>
     <label class="field">Leave out (optional)<input type="text" id="avoid" value="${esc(p.avoid)}" placeholder="e.g. mushrooms, olives" autocomplete="off"></label>
     <div class="card small muted">Budget for this: <strong style="color:var(--ink)">${money(Math.max(0, available()))}</strong> (what’s left this week, minus what’s already on your list).</div>
-    <button class="btn accent big block" type="submit">${ic('search')}${p.mode === 'week' ? 'Make my plan' : 'Show recipes'}</button>
+    <button class="btn accent big block" type="submit">${ic('search')}${p.mode === 'week' ? 'Make my plan' : 'Show 5 recipes'}</button>
     ${!S.apiKey ? '<p class="xs muted" style="margin:0;text-align:center">No Spoonacular key yet, so this uses sample recipes.</p>' : ''}
   </form>`;
 };
@@ -484,6 +485,7 @@ async function runFind() {
   const p = S.prefs;
   p.veg = $('#veg').checked;
   p.avoid = $('#avoid').value.trim();
+  p.query = $('#query').value.trim();
   if (!p.meals.length) { toast('Pick at least one meal.'); return; }
   save();
   if (busy) return;
@@ -492,7 +494,7 @@ async function runFind() {
   try {
     const groups = {};
     if (!S.apiKey) {
-      for (const m of p.meals) groups[m] = SAMPLES.filter(s => m === 'breakfast' ? (s.dishTypes || []).includes('breakfast') : !(s.dishTypes || []).includes('breakfast'));
+      for (const m of p.meals) groups[m] = SAMPLES.filter(s => !p.query || toks(s.title).some(w => toks(p.query).includes(w))).filter(s => m === 'breakfast' ? (s.dishTypes || []).includes('breakfast') : !(s.dishTypes || []).includes('breakfast'));
     } else {
       const per = p.mode === 'week' ? p.days * 3 + 6 : 20;
       const kinds = [...new Set(p.meals.map(m => MEAL_TYPE[m]))];
@@ -506,7 +508,7 @@ async function runFind() {
     const budget = Math.max(0, available());
     if (p.mode === 'one') {
       const all = [...new Map(Object.values(groups).flat().map(r => [r.id, r])).values()];
-      S.results = { at: Date.now(), ids: all.map(r => r.id) };
+      S.results = { at: Date.now(), ids: all.map(r => r.id), shown: 5, offset: 20, meals: p.meals.slice(), full: !!S.apiKey && Object.values(groups).some(g => g.length >= 20) };
       save(); busy = false; go('results');
     } else {
       const taken = new Set(), days = [];
@@ -538,9 +540,12 @@ V.results = () => {
   if (S.prefs.veg) ev = ev.filter(e => e.veg);
   ev.sort((a, b) => a.need.length - b.need.length || a.needCost - b.needCost || (S.ratings[b.r.id] || 3) - (S.ratings[a.r.id] || 3));
   const fit = ev.filter(e => e.needCost <= budget + 0.001), over = ev.filter(e => e.needCost > budget + 0.001);
+  const shown = Math.max(5, (S.results && S.results.shown) || 5);
+  const more = fit.length > shown, canSearch = S.results && S.results.full && S.apiKey;
   return `<div class="stack-lg">
-    <div class="row"><a class="icon-btn" href="#home">${ic('back', 'Back')}</a><div><h1 style="font-size:24px">Recipes for you</h1><div class="xs muted">${fit.length} fit your ${money(budget)} · sorted by fewest things to buy</div></div></div>
-    ${fit.length ? `<div class="stack">${fit.map(recipeCard).join('')}</div>` : `<div class="empty">Nothing fits the budget left this week. Try fewer restrictions, or raise the budget.</div>`}
+    <div class="row"><a class="icon-btn" href="#home">${ic('back', 'Back')}</a><div><h1 style="font-size:24px">Recipes for you</h1><div class="xs muted">${S.prefs.query ? 'For “' + esc(S.prefs.query) + '” · ' : ''}${fit.length} fit your ${money(budget)} · fewest things to buy first</div></div></div>
+    ${fit.length ? `<div class="stack">${fit.slice(0, shown).map(recipeCard).join('')}</div>` : `<div class="empty">Nothing fits the budget left this week. Try fewer restrictions, or raise the budget.</div>`}
+    ${more ? `<button class="btn light block" data-a="more-results">Show 5 more</button>` : canSearch ? `<button class="btn light block" data-a="search-more">${ic('search')}Search for 5 more</button>` : ''}
     ${over.length ? `<details><summary class="small" style="cursor:pointer;font-weight:600;padding:8px 0">Over budget (${over.length})</summary><div class="stack" style="margin-top:10px">${over.map(recipeCard).join('')}</div></details>` : ''}
     <p class="xs muted" style="margin:0">* Prices marked with a star are estimates. Add what you really pay in Budget &amp; prices. Recipes from Spoonacular.</p>
   </div>`;
@@ -853,6 +858,8 @@ document.addEventListener('click', ev => {
     case 'meal': { const v = t.dataset.v; p.meals = p.meals.includes(v) ? p.meals.filter(x => x !== v) : [...p.meals, v]; keepFind(); save(); render(); break; }
     case 'serv': p.servings = clamp(p.servings + +t.dataset.v, 1, 12); keepFind(); save(); render(); break;
     case 'swap': swapMeal(+t.dataset.d, +t.dataset.i); break;
+    case 'more-results': S.results.shown = (S.results.shown || 5) + 5; save(); render(); break;
+    case 'search-more': searchMore(); break;
     case 'plan-to-list': { let n = 0; for (const rid of planIds()) { const r = getRecipe(rid); if (r) n += addNeedsToList(r); } toast(n ? `Added ${n} item${n === 1 ? '' : 's'} to your list` : 'Everything is already on your list'); render(); break; }
     case 'add-list': { const n = addNeedsToList(getRecipe(id)); toast(n ? `Added ${n} item${n === 1 ? '' : 's'} to your list` : 'Already on your list'); render(); break; }
     case 'rate': { const v = +t.dataset.v; S.ratings[id] = S.ratings[id] === v ? 0 : v; if (!S.ratings[id]) delete S.ratings[id]; save(); render(); if (v <= 2 && S.ratings[id]) toast('Got it. Recipes rated 1–2 stars won’t be suggested.'); break; }
@@ -880,7 +887,25 @@ document.addEventListener('click', ev => {
     case 'export': exportBackup(); break;
   }
 });
-function keepFind() { const v = $('#veg'), av = $('#avoid'); if (v) S.prefs.veg = v.checked; if (av) S.prefs.avoid = av.value.trim(); }
+async function searchMore() {
+  if (busy || !S.results) return;
+  busy = true; toast('Searching…');
+  try {
+    const meals = S.results.meals || S.prefs.meals;
+    const kinds = [...new Set(meals.map(m => MEAL_TYPE[m]))];
+    let got = 0;
+    for (const t of kinds) {
+      const rs = await searchRecipes(meals.find(m => MEAL_TYPE[m] === t), 20, S.results.offset || 20);
+      for (const r of rs) if (!S.results.ids.includes(r.id)) { S.results.ids.push(r.id); got++; }
+      S.results.full = rs.length >= 20;
+    }
+    S.results.offset = (S.results.offset || 20) + 20;
+    S.results.shown = (S.results.shown || 5) + 5;
+    save(); busy = false; render();
+    toast(got ? 'Found more recipes' : 'No more recipes for this search');
+  } catch (e) { busy = false; toast(e instanceof ApiError ? e.message : 'Something went wrong. Try again.'); }
+}
+function keepFind() { const v = $('#veg'), av = $('#avoid'), q = $('#query'); if (v) S.prefs.veg = v.checked; if (av) S.prefs.avoid = av.value.trim(); if (q) S.prefs.query = q.value.trim(); }
 function dontHaveSheet(rid, ing, pid) {
   const it = S.pantry.find(x => x.id === pid);
   const same = it && normName(it.name) === normName(ing);

@@ -1,6 +1,6 @@
 // Offline support: the app itself, fonts and recipe photos are kept on the phone.
 // Recipe searches (api.spoonacular.com) always go to the network.
-const SHELL = 'pantry-shell-v1';
+const SHELL = 'pantry-shell-v2';
 const MEDIA = 'pantry-media-v1';
 const FILES = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 

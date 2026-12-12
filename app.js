@@ -62,6 +62,8 @@ const DEFAULTS = () => ({
   results: null,
   plan: null,
   prefs: { mode: 'week', days: 7, meals: ['dinner'], servings: 4, maxTime: 45, veg: true, avoid: '', query: '' },
+  hidden: {},
+  dislikes: { ingredients: [], cuisines: [], simple: false },
   lastBackup: null,
   quotaLeft: null
 });
@@ -70,7 +72,7 @@ function load() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { raw = null; }
   const d = DEFAULTS();
-  S = raw && typeof raw === 'object' ? { ...d, ...raw, budget: { ...d.budget, ...(raw.budget || {}) }, prefs: { ...d.prefs, ...(raw.prefs || {}) }, saved: { ...d.saved, ...(raw.saved || {}) } } : d;
+  S = raw && typeof raw === 'object' ? { ...d, ...raw, budget: { ...d.budget, ...(raw.budget || {}) }, prefs: { ...d.prefs, ...(raw.prefs || {}) }, saved: { ...d.saved, ...(raw.saved || {}) }, dislikes: { ...d.dislikes, ...(raw.dislikes || {}) } } : d;
 }
 let saveWarned = false;
 function save() {
@@ -249,19 +251,28 @@ function normalize(r) {
     time: +r.readyInMinutes || null, servings: +r.servings || 4,
     sourceUrl: safeImg(r.sourceUrl) || ('https://spoonacular.com/recipes/' + encodeURIComponent(String(r.title || '').toLowerCase().replace(/\s+/g, '-')) + '-' + r.id),
     sourceName: String(r.sourceName || r.creditsText || 'Spoonacular'),
-    pricePerServing: +r.pricePerServing || null, dishTypes: r.dishTypes || [], ingredients, steps, at: Date.now()
+    pricePerServing: +r.pricePerServing || null, dishTypes: r.dishTypes || [], ingredients, steps, at: Date.now(),
+    likes: r.aggregateLikes != null ? +r.aggregateLikes : null, score: r.spoonacularScore != null ? +r.spoonacularScore : null,
+    cuisines: Array.isArray(r.cuisines) ? r.cuisines.map(String) : []
   };
 }
 const MEAL_TYPE = { breakfast: 'breakfast', lunch: 'main course', dinner: 'main course' };
 async function searchRecipes(meal, number, offset = 0) {
   const p = S.prefs;
   const pantryNames = S.pantry.slice(0, 30).map(i => i.name).join(',');
-  const data = await api('/recipes/complexSearch', {
+  const params = sort => ({
     query: p.query || '', offset: offset || '', includeIngredients: pantryNames, type: MEAL_TYPE[meal], maxReadyTime: p.maxTime || '',
-    excludeIngredients: p.avoid || '', sort: pantryNames ? 'min-missing-ingredients' : 'popularity',
+    excludeIngredients: [p.avoid, ...S.dislikes.ingredients].filter(Boolean).join(','), excludeCuisine: S.dislikes.cuisines.join(','), sort,
     ignorePantry: 'true', fillIngredients: 'true', addRecipeInformation: 'true', addRecipeInstructions: 'true',
     instructionsRequired: 'true', number
   });
+  // Well-liked recipes first; if that finds too few, fall back to "fewest missing ingredients".
+  let data = await api('/recipes/complexSearch', params('popularity'));
+  if (pantryNames && (data.results || []).length < Math.min(8, number)) {
+    const more = await api('/recipes/complexSearch', params('min-missing-ingredients'));
+    const ids = new Set((data.results || []).map(r => r.id));
+    data = { results: [...(data.results || []), ...(more.results || []).filter(r => !ids.has(r.id))] };
+  }
   const out = (data.results || []).map(normalize).filter(r => r.ingredients.length);
   out.forEach(cacheRecipe);
   return out;
@@ -314,11 +325,89 @@ const SAMPLES = [
     steps: ['Whisk the eggs and milk with a pinch of salt.','Cook the pepper in butter for 2 minutes, then add the spinach.','Pour in the eggs and cook gently until almost set.','Add the cheese, fold and serve.'] }
 ];
 
+/* ---------- what you like ---------- */
+function allowed(r) {
+  if (!r || S.hidden[r.id] || (S.ratings[r.id] || 3) <= 2) return false;
+  if (S.dislikes.cuisines.length && (r.cuisines || []).some(c => S.dislikes.cuisines.includes(c))) return false;
+  if (S.dislikes.ingredients.length && r.ingredients.some(i => S.dislikes.ingredients.some(d => namesMatch(d, i.name)))) return false;
+  return true;
+}
+// Higher is better: well-liked recipes, things you already have, few items to buy, your own ratings.
+function rankScore(e) {
+  const r = e.r;
+  const quality = r.likes != null ? Math.log10(r.likes + 1) : 1.5;
+  const haveRatio = (e.have.length + e.staple.length) / Math.max(1, r.ingredients.length);
+  let sc = quality + 1.5 * haveRatio - 0.5 * e.need.length - 0.08 * e.needCost + ((S.ratings[r.id] || 3) - 3) * 0.8;
+  if (S.dislikes.simple) sc -= Math.max(0, r.ingredients.length - 10) * 0.15 + Math.max(0, r.steps.length - 7) * 0.2;
+  return sc;
+}
+const byRank = (a, b) => rankScore(b) - rankScore(a);
+function keyIngredients(r) {
+  const order = a => /meat|seafood|fish/i.test(a || '') ? 0 : /produce/i.test(a || '') ? 1 : /cheese|dairy/i.test(a || '') ? 2 : 3;
+  const skip = i => isStaple(i.name) || /spice|seasoning|oil, vinegar|baking|condiment/i.test(i.aisle || '') || toks(i.name).some(w => ['garlic', 'onion', 'salt', 'pepper', 'water', 'butter', 'sugar', 'flour', 'egg'].includes(w));
+  const seen = new Set(), out = [];
+  for (const i of r.ingredients.filter(i => !skip(i)).sort((a, b) => order(a.aisle) - order(b.aisle))) {
+    const k = normName(i.name);
+    if (!k || seen.has(k) || S.dislikes.ingredients.some(d => normName(d) === k)) continue;
+    seen.add(k); out.push(k);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+let lastHide = null;
+function hideRecipe(id) {
+  S.hidden[id] = Date.now();
+  const changed = [];
+  if (S.plan) for (const d of S.plan.days) d.meals.forEach((m, i) => { if (m.id === id) changed.push({ day: d.day, i, meal: m.meal }); });
+  for (const c of changed) {
+    const d = S.plan.days.find(x => x.day === c.day), slot = d.meals[c.i];
+    const used = new Set(planIds());
+    const room = available() - planCost() + evalRecipe(getRecipe(id)).needCost;
+    const next = (S.plan.pool[slot.meal] || []).map(getRecipe).filter(r => r && allowed(r) && !used.has(r.id)).map(r => evalRecipe(r))
+      .filter(e => (!S.prefs.veg || e.veg) && e.needCost <= room + 0.001).sort(byRank)[0];
+    c.newId = next ? next.r.id : null;
+    if (next) slot.id = next.r.id;
+  }
+  // No replacement fits: take the meal out of the plan (last ones first so positions stay right).
+  for (const c of changed.slice().reverse()) if (!c.newId) { const d = S.plan.days.find(x => x.day === c.day); d.meals.splice(c.i, 1); }
+  lastHide = { id, changed };
+  save();
+}
+function undoHide() {
+  if (!lastHide) return;
+  delete S.hidden[lastHide.id];
+  for (const c of lastHide.changed) {
+    const d = S.plan && S.plan.days.find(x => x.day === c.day);
+    if (!d) continue;
+    if (c.newId) { if (d.meals[c.i]) d.meals[c.i].id = lastHide.id; }
+    else d.meals.splice(c.i, 0, { meal: c.meal, id: lastHide.id });
+  }
+  lastHide = null;
+  save();
+}
+function nfuSheet(id) {
+  const r = getRecipe(id);
+  const ings = keyIngredients(r), cuis = (r.cuisines || []).filter(c => !S.dislikes.cuisines.includes(c)).slice(0, 2);
+  const swapped = lastHide && lastHide.changed.length ? (lastHide.changed.some(c => c.newId) ? ' It was swapped out of your plan.' : ' Nothing else from this search fit, so it was taken out of your plan.') : '';
+  const chip = (name, val, label) => `<label class="toggle chk"><input type="checkbox" class="sr" name="${name}" value="${esc(val)}">${label}</label>`;
+  openSheet(`<form class="stack" data-f="nfu" data-id="${esc(id)}">
+    <h2 style="font-size:20px">Hidden. Why not?</h2>
+    <p class="small muted" style="margin:0">“${esc(r.title)}” won’t be suggested again.${swapped} Tap any reasons and the app will avoid them too. Optional.</p>
+    <div class="wrap">
+      ${ings.map(k => chip('i', k, `Don’t like ${esc(k)}`)).join('')}
+      ${cuis.map(c => chip('c', c, `Don’t want ${esc(c)} food`)).join('')}
+      ${S.dislikes.simple ? '' : chip('simple', '1', 'Too complicated')}
+    </div>
+    <button class="btn accent big block" type="submit">Done</button>
+    <button class="btn light block" type="button" data-a="nfu-undo" data-id="${esc(id)}">Undo</button>
+  </form>`);
+}
+
 /* ---------- planning ---------- */
 function rankAndFit(cands, count, budget, taken = new Set()) {
-  const ev = cands.filter(r => !taken.has(r.id) && (S.ratings[r.id] || 3) > 2).map(r => evalRecipe(r))
+  const ev = cands.filter(r => !taken.has(r.id) && allowed(r)).map(r => evalRecipe(r))
     .filter(e => !S.prefs.veg || e.veg);
-  ev.sort((a, b) => (a.need.length - b.need.length) || (a.needCost - b.needCost) || ((S.ratings[b.r.id] || 3) - (S.ratings[a.r.id] || 3)));
+  ev.sort(byRank);
   const picked = [], buying = new Map();
   for (const i of S.list) if (!i.checked && !i.extra) buying.set(normName(i.name), 0);
   for (const e of ev) {
@@ -404,9 +493,14 @@ function renderNav(view) {
   nav.innerHTML = items.map(([h, i, l]) => `<a href="#${h}" class="${tab === h ? 'on' : ''}" ${tab === h ? 'aria-current="page"' : `aria-label="${l}"`}>${ic(i)}${tab === h ? l : ''}${h === 'list' && n ? `<span class="badge" aria-label="${n} to buy">${n}</span>` : ''}</a>`).join('');
 }
 const thumb = (r, size) => `<div class="thumb" style="width:${size}px;height:${size}px">${r.image ? `<img src="${esc(r.image)}" alt="" loading="lazy">` : ic('pot')}</div>`;
-function recipeCard(e) {
+function recipeCard(e, dismiss) {
   const r = e.r;
-  return `<a class="rcard" href="#recipe-${esc(r.id)}">${thumb(r, 84)}<div class="stack" style="gap:6px;flex:1">
+  const card = recipeCardLink(e, dismiss);
+  return dismiss && !r.id.startsWith('m') ? `<div style="position:relative">${card}<button class="nfu" data-a="nfu" data-id="${esc(r.id)}" aria-label="Not for us: ${esc(r.title)}">${ic('x')}</button></div>` : card;
+}
+function recipeCardLink(e, dismiss) {
+  const r = e.r;
+  return `<a class="rcard" href="#recipe-${esc(r.id)}" ${dismiss ? 'style="padding-right:46px"' : ''}>${thumb(r, 84)}<div class="stack" style="gap:6px;flex:1">
     <div class="t">${esc(r.title)}</div>
     <div class="xs muted">${r.time ? esc(r.time) + ' min · ' : ''}${S.prefs.servings} servings${r.sample ? ' · sample' : ''}</div>
     <div class="wrap" style="gap:6px">${e.need.length === 0 ? '<span class="tag have">Have everything</span>' : `<span class="tag have">Have ${e.have.length + e.staple.length} of ${e.r.ingredients.length}</span><span class="tag need">Buy ${e.need.length} · ${money(e.needCost)}${e.est ? '*' : ''}</span>`}</div>
@@ -436,8 +530,8 @@ V.home = () => {
   let matches = '';
   const res = S.results ? S.results.ids.map(getRecipe).filter(Boolean) : [];
   if (res.length) {
-    const ev = res.filter(r => (S.ratings[r.id] || 3) > 2).map(r => evalRecipe(r)).filter(e => (!S.prefs.veg || e.veg) && e.needCost <= Math.max(0, available()) + 0.001).sort((a, b) => a.need.length - b.need.length || a.needCost - b.needCost).slice(0, 3);
-    matches = `<section class="stack"><div class="between"><h2>From your last search</h2><a class="link" href="#results">See all</a></div>${ev.map(recipeCard).join('')}</section>`;
+    const ev = res.filter(allowed).map(r => evalRecipe(r)).filter(e => (!S.prefs.veg || e.veg) && e.needCost <= Math.max(0, available()) + 0.001).sort(byRank).slice(0, 3);
+    if (ev.length) matches = `<section class="stack"><div class="between"><h2>From your last search</h2><a class="link" href="#results">See all</a></div>${ev.map(e => recipeCard(e, true)).join('')}</section>`;
   }
   const mine = S.mine.map(r => evalRecipe(r)).filter(e => e.need.length <= 2).sort((a, b) => a.need.length - b.need.length).slice(0, 3);
   const mineHtml = mine.length ? `<section class="stack"><h2>From your own recipes</h2>${mine.map(recipeCard).join('')}</section>` : '';
@@ -536,17 +630,17 @@ async function runFind() {
 V.results = () => {
   const rs = S.results ? S.results.ids.map(getRecipe).filter(Boolean) : [];
   const budget = Math.max(0, available());
-  let ev = rs.filter(r => (S.ratings[r.id] || 3) > 2).map(r => evalRecipe(r));
+  let ev = rs.filter(allowed).map(r => evalRecipe(r));
   if (S.prefs.veg) ev = ev.filter(e => e.veg);
-  ev.sort((a, b) => a.need.length - b.need.length || a.needCost - b.needCost || (S.ratings[b.r.id] || 3) - (S.ratings[a.r.id] || 3));
+  ev.sort(byRank);
   const fit = ev.filter(e => e.needCost <= budget + 0.001), over = ev.filter(e => e.needCost > budget + 0.001);
   const shown = Math.max(5, (S.results && S.results.shown) || 5);
   const more = fit.length > shown, canSearch = S.results && S.results.full && S.apiKey;
   return `<div class="stack-lg">
-    <div class="row"><a class="icon-btn" href="#home">${ic('back', 'Back')}</a><div><h1 style="font-size:24px">Recipes for you</h1><div class="xs muted">${S.prefs.query ? 'For “' + esc(S.prefs.query) + '” · ' : ''}${fit.length} fit your ${money(budget)} · fewest things to buy first</div></div></div>
-    ${fit.length ? `<div class="stack">${fit.slice(0, shown).map(recipeCard).join('')}</div>` : `<div class="empty">Nothing fits the budget left this week. Try fewer restrictions, or raise the budget.</div>`}
+    <div class="row"><a class="icon-btn" href="#home">${ic('back', 'Back')}</a><div><h1 style="font-size:24px">Recipes for you</h1><div class="xs muted">${S.prefs.query ? 'For “' + esc(S.prefs.query) + '” · ' : ''}${fit.length} fit your ${money(budget)} · best matches first</div></div></div>
+    ${fit.length ? `<div class="stack">${fit.slice(0, shown).map(e => recipeCard(e, true)).join('')}</div>` : `<div class="empty">Nothing fits the budget left this week. Try fewer restrictions, or raise the budget.</div>`}
     ${more ? `<button class="btn light block" data-a="more-results">Show 5 more</button>` : canSearch ? `<button class="btn light block" data-a="search-more">${ic('search')}Search for 5 more</button>` : ''}
-    ${over.length ? `<details><summary class="small" style="cursor:pointer;font-weight:600;padding:8px 0">Over budget (${over.length})</summary><div class="stack" style="margin-top:10px">${over.map(recipeCard).join('')}</div></details>` : ''}
+    ${over.length ? `<details><summary class="small" style="cursor:pointer;font-weight:600;padding:8px 0">Over budget (${over.length})</summary><div class="stack" style="margin-top:10px">${over.map(e => recipeCard(e, true)).join('')}</div></details>` : ''}
     <p class="xs muted" style="margin:0">* Prices marked with a star are estimates. Add what you really pay in Budget &amp; prices. Recipes from Spoonacular.</p>
   </div>`;
 };
@@ -558,7 +652,7 @@ V.plan = () => {
     <div class="row"><a class="icon-btn" href="#home">${ic('back', 'Back')}</a><div><h1 style="font-size:24px">Your ${S.plan.days.length}-day plan</h1><div class="xs muted">${S.prefs.servings} servings each</div></div></div>
     <div class="dark stack" style="gap:8px"><div class="between"><span class="muted small">Still to buy for this plan</span><strong style="font-size:22px">${money(cost)}</strong></div><div class="xs muted">${money(Math.max(0, budget))} available this week${cost > budget + 0.001 ? ' · over budget after changes' : ''}</div></div>
     ${S.plan.short ? `<div class="card small">Only ${planIds().length} meals fit your budget and filters. Swap in others or loosen the filters.</div>` : ''}
-    ${S.plan.days.map(d => `<section class="stack" style="gap:8px"><h2>${S.plan.days.length > 1 ? 'Day ' + d.day : 'Your meal'}</h2>
+    ${S.plan.days.filter(d => d.meals.length).map(d => `<section class="stack" style="gap:8px"><h2>${S.plan.days.length > 1 ? 'Day ' + d.day : 'Your meal'}</h2>
       ${d.meals.map((m, mi) => { const r = getRecipe(m.id); if (!r) return ''; const e = evalRecipe(r); return `<div class="rcard" style="padding:8px">
         <a href="#recipe-${esc(r.id)}" style="display:flex;gap:12px;flex:1;align-items:center;color:inherit;text-decoration:none">${thumb(r, 64)}<div style="flex:1"><div class="xs muted">${esc(cap(m.meal))}${r.time ? ' · ' + esc(r.time) + ' min' : ''}</div><div class="t" style="font-size:14px">${esc(r.title)}</div><div class="xs" style="margin-top:3px">${e.need.length ? `<span style="color:var(--need);font-weight:600">Buy ${e.need.length} · ${money(e.needCost)}</span>` : '<span style="color:var(--have);font-weight:600">Have everything</span>'}</div></div></a>
         <button class="icon-btn" data-a="swap" data-d="${d.day}" data-i="${mi}" aria-label="Swap ${esc(r.title)}" style="background:var(--white)">${ic('swap')}</button></div>`; }).join('')}
@@ -587,7 +681,8 @@ V.recipe = id => {
     </div>
     <div class="sheet-top stack-lg">
       <div><h1 style="font-size:24px">${esc(r.title)}</h1><div class="small muted" style="margin-top:4px">${r.time ? esc(r.time) + ' min · ' : ''}${S.prefs.servings} servings${e.scale !== 1 ? ` (scaled from ${esc(r.servings)})` : ''}${r.sample ? ' · sample recipe' : ''}</div>
-        <div class="stars" role="group" aria-label="Rate this recipe" style="margin-top:6px">${[1, 2, 3, 4, 5].map(n => `<button data-a="rate" data-id="${esc(r.id)}" data-v="${n}" aria-pressed="${n <= rating}" aria-label="${n} star${n > 1 ? 's' : ''}">${'<svg viewBox="0 0 24 24" aria-hidden="true">' + I.star + '</svg>'}</button>`).join('')}</div></div>
+        <div class="stars" role="group" aria-label="Rate this recipe" style="margin-top:6px">${[1, 2, 3, 4, 5].map(n => `<button data-a="rate" data-id="${esc(r.id)}" data-v="${n}" aria-pressed="${n <= rating}" aria-label="${n} star${n > 1 ? 's' : ''}">${'<svg viewBox="0 0 24 24" aria-hidden="true">' + I.star + '</svg>'}</button>`).join('')}</div>
+        ${mine ? '' : S.hidden[r.id] ? `<div class="row small" style="margin-top:6px"><span class="muted">Hidden from suggestions.</span><button class="link" data-a="unhide" data-id="${esc(r.id)}">Show it again</button></div>` : `<button class="btn ghost" data-a="nfu" data-id="${esc(r.id)}" style="min-height:40px;margin-top:8px;font-size:14px">${ic('x')}Not for us</button>`}</div>
       <div class="grid2">
         <div class="card" style="background:var(--have-bg);color:var(--have)"><div style="font-size:22px;font-weight:700">${e.have.length + e.staple.length}</div><div class="xs" style="font-weight:600">already have</div></div>
         <div class="card" style="background:var(--need-bg);color:var(--need)"><div style="font-size:22px;font-weight:700">${e.need.length ? e.need.length + ' · ' + money(e.needCost) : '0'}</div><div class="xs" style="font-weight:600">to buy${e.est && e.need.length ? ' (estimate)' : ''}</div></div>
@@ -816,6 +911,13 @@ V.settings = () => `<div class="stack-lg">
     ${S.quotaLeft ? `<p class="xs muted" style="margin:0">About ${esc(Math.max(0, Math.floor(S.quotaLeft.left)))} search points left today (as of ${esc(new Date(S.quotaLeft.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}).</p>` : ''}
   </form>
   <section class="card stack" style="gap:10px">
+    <h2>Not for us</h2>
+    <p class="small muted" style="margin:0">Searches skip these. Tap × to allow one again.</p>
+    ${S.dislikes.ingredients.length || S.dislikes.cuisines.length ? `<div class="wrap">${S.dislikes.ingredients.map(v => `<span class="chip" style="background:var(--white)">${esc(cap(v))}<button class="icon-btn" style="width:28px;height:28px;background:transparent" data-a="del-dislike" data-k="ingredients" data-v="${esc(v)}" aria-label="Allow ${esc(v)} again">${ic('x')}</button></span>`).join('')}${S.dislikes.cuisines.map(v => `<span class="chip" style="background:var(--white)">${esc(v)} food<button class="icon-btn" style="width:28px;height:28px;background:transparent" data-a="del-dislike" data-k="cuisines" data-v="${esc(v)}" aria-label="Allow ${esc(v)} food again">${ic('x')}</button></span>`).join('')}</div>` : '<div class="small muted">Nothing yet. Tap × on a recipe or “Not for us” on its page.</div>'}
+    <label class="between small" style="cursor:pointer"><span><strong>Prefer simpler recipes</strong><br><span class="muted xs">Fewer ingredients and steps rank higher</span></span><input type="checkbox" data-a="simple" ${S.dislikes.simple ? 'checked' : ''}></label>
+    ${Object.keys(S.hidden).length ? `<div class="between small"><span class="muted">${Object.keys(S.hidden).length} hidden recipe${Object.keys(S.hidden).length === 1 ? '' : 's'}</span><button class="link" data-a="unhide-all">Show them again</button></div>` : ''}
+  </section>
+  <section class="card stack" style="gap:10px">
     <h2>Backup</h2>
     <p class="small muted" style="margin:0">Everything is stored on this phone. Save a backup file now and then, so a cleared browser or a new phone doesn’t lose it.${S.lastBackup ? ` Last backup: ${esc(new Date(S.lastBackup).toLocaleDateString())}.` : ' No backup yet.'}</p>
     <button class="btn block" data-a="export">Save backup file</button>
@@ -848,7 +950,7 @@ document.addEventListener('click', ev => {
   if (!t) return;
   const a = t.dataset.a, id = t.dataset.id;
   if (a === 'close-sheet-bg') { if (ev.target === t) closeSheet(); return; }
-  if (['step', 'check', 'myprices', 'import'].includes(a)) return; // handled on change
+  if (['step', 'check', 'myprices', 'import', 'simple'].includes(a)) return; // handled on change
   ev.preventDefault();
   const p = S.prefs;
   switch (a) {
@@ -858,6 +960,11 @@ document.addEventListener('click', ev => {
     case 'meal': { const v = t.dataset.v; p.meals = p.meals.includes(v) ? p.meals.filter(x => x !== v) : [...p.meals, v]; keepFind(); save(); render(); break; }
     case 'serv': p.servings = clamp(p.servings + +t.dataset.v, 1, 12); keepFind(); save(); render(); break;
     case 'swap': swapMeal(+t.dataset.d, +t.dataset.i); break;
+    case 'nfu': hideRecipe(id); render(); nfuSheet(id); break;
+    case 'nfu-undo': undoHide(); closeSheet(); render(); toast('Undone'); break;
+    case 'unhide': delete S.hidden[id]; save(); render(); break;
+    case 'del-dislike': { const k = t.dataset.k, v = t.dataset.v; S.dislikes[k] = S.dislikes[k].filter(x => x !== v); save(); render(); break; }
+    case 'unhide-all': S.hidden = {}; save(); render(); toast('Hidden recipes can show up again'); break;
     case 'more-results': S.results.shown = (S.results.shown || 5) + 5; save(); render(); break;
     case 'search-more': searchMore(); break;
     case 'plan-to-list': { let n = 0; for (const rid of planIds()) { const r = getRecipe(rid); if (r) n += addNeedsToList(r); } toast(n ? `Added ${n} item${n === 1 ? '' : 's'} to your list` : 'Everything is already on your list'); render(); break; }
@@ -922,8 +1029,8 @@ function swapMeal(day, i) {
   if (!slot) return;
   const pool = (S.plan.pool[slot.meal] || []).map(getRecipe).filter(Boolean);
   const used = new Set(planIds());
-  const others = pool.filter(r => !used.has(r.id) && (S.ratings[r.id] || 3) > 2).map(r => evalRecipe(r)).filter(e => !S.prefs.veg || e.veg)
-    .sort((a, b) => a.need.length - b.need.length || a.needCost - b.needCost);
+  const others = pool.filter(r => !used.has(r.id) && allowed(r)).map(r => evalRecipe(r)).filter(e => !S.prefs.veg || e.veg)
+    .sort(byRank);
   if (!others.length) { toast('No other recipes in this search. Start over to search again.'); return; }
   const cur = evalRecipe(getRecipe(slot.id));
   const room = available() - planCost() + cur.needCost;
@@ -938,6 +1045,7 @@ document.addEventListener('change', ev => {
   if (a === 'step') { const i = +t.dataset.i; cookState.done = t.checked ? [...new Set([...cookState.done, i])] : cookState.done.filter(x => x !== i); render(); }
   if (a === 'check') { const it = S.list.find(x => x.id === t.dataset.id); if (it) { it.checked = t.checked; save(); render(); } }
   if (a === 'myprices') { S.budget.useMyPrices = t.checked; save(); }
+  if (a === 'simple') { S.dislikes.simple = t.checked; save(); }
   if (a === 'import') importBackup(t.files && t.files[0]);
 });
 
@@ -986,6 +1094,16 @@ document.addEventListener('submit', ev => {
       if (on.size && r && !r.id.startsWith('m') && !r.sample) S.saved.recipes[id] = r; else if (!on.size) delete S.saved.recipes[id];
       save(); closeSheet(); render(); toast(on.size ? 'Saved' : 'Removed from saved'); break;
     }
+    case 'nfu': {
+      const ings = fd.getAll('i').map(String), cs = fd.getAll('c').map(String);
+      for (const k of ings) if (!S.dislikes.ingredients.includes(k)) S.dislikes.ingredients.push(k);
+      for (const c of cs) if (!S.dislikes.cuisines.includes(c)) S.dislikes.cuisines.push(c);
+      if (fd.get('simple')) S.dislikes.simple = true;
+      lastHide = null; save(); closeSheet();
+      if (route().view === 'recipe') { if (history.length > 1) history.back(); else go('home'); } else render();
+      toast(ings.length || cs.length ? 'Got it. Future searches will skip those.' : 'Hidden');
+      break;
+    }
     case 'new-folder': { const n = g('n'); if (n) { const nid = uid(); S.saved.folders.push({ id: nid, name: n, ids: [] }); savedFolder = nid; save(); } closeSheet(); render(); break; }
     case 'myrecipe': {
       const id = f.dataset.id === 'new' ? 'm' + uid() : f.dataset.id;
@@ -1018,7 +1136,7 @@ async function importBackup(file) {
     const d = j && j.app === 'pantry' ? j.data : null;
     if (!d || !Array.isArray(d.pantry)) throw new Error('bad');
     const base = DEFAULTS();
-    S = { ...base, ...d, budget: { ...base.budget, ...(d.budget || {}) }, prefs: { ...base.prefs, ...(d.prefs || {}) }, saved: { ...base.saved, ...(d.saved || {}) } };
+    S = { ...base, ...d, budget: { ...base.budget, ...(d.budget || {}) }, prefs: { ...base.prefs, ...(d.prefs || {}) }, saved: { ...base.saved, ...(d.saved || {}) }, dislikes: { ...base.dislikes, ...(d.dislikes || {}) } };
     save(); render(); toast('Backup restored');
   } catch (e) { toast('That file isn’t a Pantry backup.'); }
 }
